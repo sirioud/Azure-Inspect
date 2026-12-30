@@ -19,7 +19,7 @@ from flask import (
 
 from dotenv import load_dotenv
 
-from ..config import AzureConfig, load_config
+from ..config import AzureConfig, load_config, load_proxmox_config
 from ..costs import cost_by_resource_group
 from ..logs import get_activity_log
 from ..resources import list_resource_groups
@@ -120,6 +120,8 @@ _INDEX_HTML = """<!doctype html>
   tbody tr:hover { background:rgba(255,255,255,.04); }
   td b, .mono { font-family:var(--mono); }
   .pill { padding:2px 9px; border-radius:999px; font-size:.7rem; font-weight:600; font-family:var(--mono); }
+  .meter { height:8px; border-radius:5px; background:rgba(255,255,255,.08); overflow:hidden; }
+  .meter > div { height:100%; background:linear-gradient(90deg,var(--accent),var(--cyan)); transition:width .5s ease; }
   .ok { background:rgba(16,185,129,.14); color:var(--green); } .fail { background:rgba(255,59,92,.14); color:var(--red); }
   .state { background:rgba(52,211,153,.14); color:var(--cyan); }
   .warn { background:rgba(245,197,66,.16); color:var(--amber); }
@@ -204,6 +206,10 @@ _INDEX_HTML = """<!doctype html>
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.3 1 2.1h6c0-.8.4-1.6 1-2.1A7 7 0 0 0 12 2Z"/></svg>
     <span class="nav-label">Advisor</span>
   </div>
+  <div class="nav-item" data-view="proxmox">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>
+    <span class="nav-label">Proxmox</span>
+  </div>
   <div class="nav-item" data-view="alerts">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3 2 20h20L12 3Z"/><path d="M12 10v4M12 17h.01"/></svg>
     <span class="nav-label">Alerts</span>
@@ -236,6 +242,7 @@ _INDEX_HTML = """<!doctype html>
       <div class="kpi k-score"><div class="k">Posture</div><div class="v" id="c-score">–</div><div class="sub" id="c-score-sub">compliant</div></div>
       <div class="kpi k-find"><div class="k">Open findings</div><div class="v" id="c-find">–</div><div class="sub" id="c-find-sub">critical + high</div></div>
       <div class="kpi k-cost"><div class="k">Spend (30d)</div><div class="v" id="c-cost">–</div></div>
+      <div class="kpi k-pve"><div class="k">Proxmox guests</div><div class="v" id="c-pve">–</div><div class="sub" id="c-pve-sub">running</div></div>
     </div>
 
     <!-- POSTURE (security landing) -->
@@ -291,6 +298,17 @@ _INDEX_HTML = """<!doctype html>
     <div class="view" id="view-advisor">
       <div class="grid">
         <div class="panel w12"><div class="panel-head"><h2><span class="dot"></span> Azure Advisor recommendations</h2></div><div id="advisor"><div class="loading"><div class="sk" style="width:55%"></div><div class="sk" style="width:80%"></div><div class="sk" style="width:65%"></div></div></div></div>
+      </div>
+    </div>
+
+    <!-- PROXMOX -->
+    <div class="view" id="view-proxmox">
+      <div class="grid">
+        <div class="panel"><div class="panel-head"><h2><span class="dot"></span> Node</h2></div><span class="pill state" id="pve-node-badge">–</span></div>
+        <div class="panel"><div class="panel-head"><h2><span class="dot"></span> CPU</h2></div><div class="v" id="pve-cpu">–</div></div>
+        <div class="panel"><div class="panel-head"><h2><span class="dot"></span> Memory</h2></div><div class="v" id="pve-mem">–</div><div class="meter" style="margin-top:.5rem"><div id="pve-mem-bar" style="width:0%"></div></div></div>
+        <div class="panel"><div class="panel-head"><h2><span class="dot"></span> Disk</h2></div><div class="v" id="pve-disk">–</div><div class="meter" style="margin-top:.5rem"><div id="pve-disk-bar" style="width:0%"></div></div></div>
+        <div class="panel w12"><div class="panel-head"><h2><span class="dot"></span> VMs &amp; containers</h2></div><div id="pve-guests"><div class="loading"><div class="sk" style="width:55%"></div><div class="sk" style="width:80%"></div><div class="sk" style="width:65%"></div></div></div></div>
       </div>
     </div>
 
@@ -473,6 +491,39 @@ function renderAdvisor(el, list){
   let rows=list.map(a=>`<tr><td><span class="pill sev-${esc(a.impact)}">${esc(a.impact)}</span></td><td><b>${esc(a.category)}</b></td><td>${esc(a.short_description||a.risk)}</td></tr>`).join('');
   el.innerHTML=`<table><thead><tr><th>IMPACT</th><th>CATEGORY</th><th>RECOMMENDATION</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
+function fmtBytes(n){ if(n==null) return '–'; const u=['B','KB','MB','GB','TB']; let i=0,v=Number(n);
+  while(v>=1024 && i<u.length-1){ v/=1024; i++; } return v.toFixed(v<10&&i>0?1:0)+' '+u[i]; }
+function fmtUptime(s){ if(s==null) return '–'; const d=Math.floor(s/86400), h=Math.floor((s%86400)/3600);
+  return d>0 ? d+'d '+h+'h' : h+'h'; }
+function renderProxmoxView(data){
+  const badge=document.getElementById('pve-node-badge');
+  const kpi=document.getElementById('c-pve'), kpiSub=document.getElementById('c-pve-sub');
+  if(data && data.error){
+    badge.textContent=data.code==='not_configured'?'not configured':'not ready'; badge.className='pill state';
+    document.getElementById('pve-cpu').textContent='–'; document.getElementById('pve-mem').textContent='–';
+    document.getElementById('pve-disk').textContent='–'; kpi.textContent='–'; kpiSub.textContent=data.error;
+    document.getElementById('pve-guests').innerHTML=`<div class="state-box"><div class="t">${esc(data.error)}</div></div>`;
+    return;
+  }
+  const node=data.node, guests=data.guests||[];
+  if(!node){ badge.textContent='no data'; badge.className='pill state'; return; }
+  badge.textContent=node.status==='online'?'online':'down'; badge.className='pill '+(node.status==='online'?'ok':'fail');
+  document.getElementById('pve-cpu').textContent=node.cpu_percent.toFixed(1)+'%';
+  const memPct=node.mem_total?Math.round(node.mem_used/node.mem_total*100):0;
+  const diskPct=node.disk_total?Math.round(node.disk_used/node.disk_total*100):0;
+  document.getElementById('pve-mem').textContent=memPct+'% · '+fmtBytes(node.mem_used)+' / '+fmtBytes(node.mem_total);
+  document.getElementById('pve-mem-bar').style.width=memPct+'%';
+  document.getElementById('pve-disk').textContent=diskPct+'% · '+fmtBytes(node.disk_used)+' / '+fmtBytes(node.disk_total);
+  document.getElementById('pve-disk-bar').style.width=diskPct+'%';
+  const running=guests.filter(g=>g.status==='running').length;
+  kpi.textContent=running+' / '+guests.length; kpiSub.textContent='running · '+fmtUptime(node.uptime_seconds)+' uptime';
+  const el=document.getElementById('pve-guests');
+  if(!guests.length){ el.innerHTML='<div class="state-box"><div class="t">No VMs or containers found</div></div>'; return; }
+  const rows=guests.map(g=>`<tr><td><b>${esc(g.name)}</b></td><td class="loc">${esc(g.type)} #${g.vmid}</td>`+
+    `<td><span class="pill ${g.status==='running'?'ok':'fail'}">${esc(g.status)}</span></td>`+
+    `<td>${g.cpu_percent.toFixed(1)}%</td><td class="loc">${fmtBytes(g.mem_used)} / ${fmtBytes(g.mem_total)}</td></tr>`).join('');
+  el.innerHTML=`<table><thead><tr><th>NAME</th><th>ID</th><th>STATUS</th><th>CPU</th><th>MEMORY</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
 function renderFeed(el, logs, findings){
   const items=[];
   (logs||[]).slice(0,8).forEach(l=>items.push({color:'#34d399',title:esc(l.operation||'activity'),sub:(l.resource_group||'')+' · '+(l.status||'')+' · '+rel(l.event_timestamp)}));
@@ -516,7 +567,7 @@ async function loadAll(){
     const s=await (await fetch('/api/summary')).json();
     if(s.error){ if(s.code==='not_configured') toast(s.error); }
     const days=document.getElementById('days').value;
-    const [inv, comp, findings, advisor, logs, alerts, history]=await Promise.all([
+    const [inv, comp, findings, advisor, logs, alerts, history, pve]=await Promise.all([
       fetch('/api/inventory').then(r=>r.json()).catch(()=>null),
       fetch('/api/compliance').then(r=>r.json()).catch(()=>null),
       fetch('/api/findings').then(r=>r.json()).catch(()=>null),
@@ -524,6 +575,7 @@ async function loadAll(){
       fetch('/api/logs').then(r=>r.json()).catch(()=>[]),
       fetch('/api/alerts').then(r=>r.json()).catch(()=>null),
       fetch('/api/history').then(r=>r.json()).catch(()=>[]),
+      fetch('/api/proxmox').then(r=>r.json()).catch(e=>({error:String(e),code:'error'})),
     ]);
     if(s&&!s.error){
       const comp4kpi=comp||{};
@@ -536,6 +588,7 @@ async function loadAll(){
     renderAdvisor(document.getElementById('advisor'), advisor);
     renderFeed(document.getElementById('feed'), logs, findings);
     renderAlerts(document.getElementById('alerts'), alerts);
+    renderProxmoxView(pve);
     if(history){ renderTrend('resTrend', history, 'resources', '#10b981'); renderTrend('postureTrend', history, 'posture_pct', '#34d399'); renderTrend('costTrend', history, 'cost', '#f5c542'); }
     fill('rg','/api/resources',renderRg,'rg-search');
     stamp(); updateSynced();
@@ -612,6 +665,12 @@ _LOGIN_HTML = """<!doctype html>
 _NOT_CONFIGURED = {
     "error": "Azure credentials are not configured. Set AZURE_TENANT_ID, "
              "AZURE_CLIENT_ID, AZURE_CLIENT_SECRET and AZURE_SUBSCRIPTION_ID.",
+    "code": "not_configured",
+}
+
+_PROXMOX_NOT_CONFIGURED = {
+    "error": "Proxmox node monitoring is not configured. Set PROXMOX_HOST, "
+             "PROXMOX_NODE, PROXMOX_TOKEN_ID and PROXMOX_TOKEN_SECRET.",
     "code": "not_configured",
 }
 
@@ -1075,8 +1134,62 @@ def create_app(
                 "state": stale_state, "last_fired": _last_fired("stale_cost"),
                 "detail": "cost cache has not refreshed successfully",
             })
+            # 4) Azure RBAC permission change — baseline set by refresher.evaluate_alerts.
+            try:
+                from ..compliance import list_role_assignments
+                current_roles = {
+                    (r.role, r.principal_id, r.scope) for r in list_role_assignments(cfg)
+                }
+                rbac_baseline = cache.value("rbac_baseline")
+                rbac_state = "ok"
+                if rbac_baseline is not None:
+                    baseline_roles = {tuple(t) for t in rbac_baseline}
+                    if current_roles != baseline_roles:
+                        rbac_state = "firing"
+            except Exception:
+                rbac_state = "ok"
+            rules.append({
+                "key": "rbac_change", "name": "RBAC permission change",
+                "state": rbac_state, "last_fired": al.last_fired_prefix("rbac_"),
+                "detail": "a role assignment was added or removed vs. the stored baseline",
+            })
+            # Proxmox rules only when the node is configured.
+            pve_cfg = load_proxmox_config()
+            if pve_cfg is not None:
+                node_ok = cache.value("proxmox_node") is not None
+                rules.append({
+                    "key": "proxmox_unreachable", "name": f"Proxmox node '{pve_cfg.node}' unreachable",
+                    "state": "ok" if node_ok else "firing",
+                    "last_fired": al.last_fired_prefix("proxmox_unreachable"),
+                    "detail": "the node did not respond to the last status poll",
+                })
+                guests = cache.value("proxmox_guests") or []
+                running_now = {f"{g['type']}:{g['vmid']}" for g in guests if g.get("status") == "running"}
+                pve_baseline = cache.value("pve_running_baseline")
+                guest_state = "ok"
+                if pve_baseline is not None and set(pve_baseline) - running_now:
+                    guest_state = "firing"
+                rules.append({
+                    "key": "proxmox_guest_down", "name": "Proxmox VM/CT down",
+                    "state": guest_state, "last_fired": al.last_fired_prefix("pve_down:"),
+                    "detail": "a previously-running VM/CT stopped unexpectedly",
+                })
             return {"rules": rules, "telegram_configured": bool(al._read_env(al._ENV_PATH).get("TELEGRAM_BOT_TOKEN"))}
         return _safe(lambda cfg: cache.cached("alerts", lambda: _compute(cfg), force=False), config_provider)
+
+    @app.route("/api/proxmox")
+    def api_proxmox():
+        pve_cfg = load_proxmox_config()
+        if pve_cfg is None:
+            return jsonify(dict(_PROXMOX_NOT_CONFIGURED)), 503
+        node = cache.value("proxmox_node")
+        guests = cache.value("proxmox_guests")
+        if node is None and guests is None:
+            return jsonify({
+                "error": "Proxmox data has not been fetched yet — try Sync now.",
+                "code": "not_ready",
+            }), 503
+        return jsonify({"node": node, "guests": guests or []})
 
     @app.route("/api/export")
     def api_export():
@@ -1084,7 +1197,8 @@ def create_app(
         def _compute(cfg):
             snap = {}
             for k in ("summary", "resources", "inventory", "compliance", "advisor",
-                      "findings", "costs_30", "costs_daily", "logs", "history"):
+                      "findings", "costs_30", "costs_daily", "logs", "history",
+                      "proxmox_node", "proxmox_guests"):
                 snap[k] = cache.value(k)
             snap["generated_at"] = datetime.now(timezone.utc).isoformat()
             return snap
@@ -1100,7 +1214,8 @@ def create_app(
         # Report data freshness, not just process liveness: a 200 here means
         # the process is up AND we know when each dataset was last written.
         freshness = {k: cache.written_at(k) for k in
-                     ("summary", "resources", "costs_30", "logs", "compliance")}
+                     ("summary", "resources", "costs_30", "logs", "compliance",
+                      "proxmox_node", "proxmox_guests")}
         configured = _load_cfg(config_provider) is not None
         return jsonify({
             "status": "ok" if configured else "not_configured",
@@ -1111,7 +1226,7 @@ def create_app(
     def api_freshness():
         """Per-dataset last-successful-write timestamps (ISO or null)."""
         keys = ("summary", "resources", "costs_7", "costs_30", "costs_90",
-                "logs", "compliance")
+                "logs", "compliance", "proxmox_node", "proxmox_guests")
         return jsonify({k: cache.written_at(k) for k in keys})
 
     @app.route("/api/refresh", methods=["POST"])
@@ -1126,7 +1241,7 @@ def create_app(
             cfg = _lc()
         except Exception as exc:
             return jsonify({"error": f"config unavailable: {exc}", "code": "not_configured"}), 503
-        results = _refresh_once(cache, cfg)
+        results = _refresh_once(cache, cfg, load_proxmox_config())
         return jsonify({"refreshed": results, "ok": all(v == "ok" for v in results.values())})
 
     return app

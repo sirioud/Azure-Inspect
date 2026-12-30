@@ -78,6 +78,26 @@ def _last_alerted(key: str) -> float:
         return 0.0
 
 
+def last_fired_prefix(prefix: str) -> float | None:
+    """Return the most recent cooldown timestamp among keys starting with ``prefix``.
+
+    Used by rule-level alert views (one row for "RBAC change", say) where the
+    actual cooldown keys are per-entity (``rbac_added:Owner:p2``): this finds
+    the most recent firing across all of them.
+    """
+    try:
+        con = sqlite3.connect(_DB_PATH)
+        cur = con.cursor()
+        cur.execute("CREATE TABLE IF NOT EXISTS alert_cooldown (key TEXT PRIMARY KEY, ts REAL)")
+        row = cur.execute(
+            "SELECT MAX(ts) FROM alert_cooldown WHERE key LIKE ?", (prefix + "%",)
+        ).fetchone()
+        con.close()
+        return row[0] if row and row[0] is not None else None
+    except sqlite3.Error:
+        return None
+
+
 def _mark_alerted(key: str) -> None:
     try:
         con = sqlite3.connect(_DB_PATH)
@@ -95,15 +115,57 @@ def _mark_alerted(key: str) -> None:
         pass
 
 
+def _record(key: str, message: str) -> None:
+    """Append ``message`` to the alert-history table (best-effort).
+
+    This is what lets the dashboard show a "Recent alerts" panel in addition
+    to the Telegram notification — Telegram delivery and on-dashboard history
+    are independent, so a Telegram outage never hides an alert from the UI.
+    """
+    try:
+        con = sqlite3.connect(_DB_PATH)
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS alert_history "
+            "(id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT, message TEXT, ts REAL)"
+        )
+        con.execute(
+            "INSERT INTO alert_history(key, message, ts) VALUES(?, ?, ?)",
+            (key, message, time.time()),
+        )
+        con.commit()
+        con.close()
+    except sqlite3.Error:
+        pass
+
+
+def recent(limit: int = 30) -> list[dict]:
+    """Return the most recent alerts (newest first), for the dashboard."""
+    try:
+        con = sqlite3.connect(_DB_PATH)
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS alert_history "
+            "(id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT, message TEXT, ts REAL)"
+        )
+        rows = con.execute(
+            "SELECT key, message, ts FROM alert_history ORDER BY ts DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        con.close()
+    except sqlite3.Error:
+        return []
+    return [{"key": k, "message": m, "ts": ts} for k, m, ts in rows]
+
+
 def alert(key: str, message: str) -> bool:
     """Send ``message`` only if ``key`` hasn't fired within COOLDOWN_SECONDS.
 
-    Returns True if an alert was actually sent.
+    Returns True if an alert was actually sent. The message is recorded to
+    local history regardless of whether Telegram delivery succeeds, so it
+    still shows up on the dashboard during a Telegram outage.
     """
     now = time.time()
     if now - _last_alerted(key) < COOLDOWN_SECONDS:
         return False
-    if send(message):
-        _mark_alerted(key)
-        return True
-    return False
+    _mark_alerted(key)
+    _record(key, message)
+    return send(message)

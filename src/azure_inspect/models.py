@@ -82,6 +82,63 @@ class ActivityEvent:
         )
 
 
+@dataclass
+class ProxmoxNodeStatus:
+    """Point-in-time health of a Proxmox VE node."""
+
+    node: str
+    status: str  # "online" | "unreachable"
+    cpu_percent: float
+    mem_used: int
+    mem_total: int
+    disk_used: int
+    disk_total: int
+    uptime_seconds: int
+    loadavg: tuple[float, float, float]
+
+    @classmethod
+    def from_api(cls, node: str, payload: dict) -> "ProxmoxNodeStatus":
+        mem = payload.get("memory", {})
+        disk = payload.get("rootfs", {})
+        load = payload.get("loadavg", [0, 0, 0])
+        return cls(
+            node=node,
+            status="online",
+            cpu_percent=round(float(payload.get("cpu", 0.0)) * 100, 1),
+            mem_used=int(mem.get("used", 0)),
+            mem_total=int(mem.get("total", 0)),
+            disk_used=int(disk.get("used", 0)),
+            disk_total=int(disk.get("total", 0)),
+            uptime_seconds=int(payload.get("uptime", 0)),
+            loadavg=tuple(float(x) for x in load[:3]) if load else (0.0, 0.0, 0.0),
+        )
+
+
+@dataclass
+class ProxmoxGuest:
+    """A single VM (qemu) or container (lxc) on a Proxmox node."""
+
+    vmid: int
+    name: str
+    type: str  # "qemu" | "lxc"
+    status: str  # "running" | "stopped" | ...
+    cpu_percent: float
+    mem_used: int
+    mem_total: int
+
+    @classmethod
+    def from_api(cls, guest_type: str, payload: dict) -> "ProxmoxGuest":
+        return cls(
+            vmid=int(payload.get("vmid", 0)),
+            name=payload.get("name", "unknown"),
+            type=guest_type,
+            status=payload.get("status", "unknown"),
+            cpu_percent=round(float(payload.get("cpu", 0.0)) * 100, 1),
+            mem_used=int(payload.get("mem", 0)),
+            mem_total=int(payload.get("maxmem", 0)),
+        )
+
+
 def _localize(value: object) -> str:
     """Unwrap an Azure LocalizableString ({'value':..., 'localizedValue':...})."""
     if isinstance(value, dict):

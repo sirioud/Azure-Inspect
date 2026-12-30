@@ -26,6 +26,23 @@ Required environment variables (see `.env.example`):
 
 > ⚠️ Never commit your real `.env`. It is git-ignored.
 
+### Optional: local Proxmox node monitoring
+
+Set `PROXMOX_HOST`, `PROXMOX_NODE`, `PROXMOX_TOKEN_ID` and
+`PROXMOX_TOKEN_SECRET` (see `.env.example`) to add a "Local node (Proxmox)"
+section to the dashboard — node CPU/memory/disk/uptime plus every VM/CT's
+status. Leave them unset and that section just shows a "not configured"
+state; nothing else is affected.
+
+Create a dedicated **read-only** API token on the Proxmox node itself:
+
+```bash
+pveum user token add root@pam azure-inspect --privsep 1
+pveum acl modify / --tokens 'root@pam!azure-inspect' --roles PVEAuditor
+```
+
+`PVEAuditor` can only read status — it cannot start/stop/modify anything.
+
 ## CLI
 
 ```bash
@@ -63,8 +80,28 @@ web UI, it does not change how Azure is queried.
 - `logs` — Monitor activity-log fetch
 - `cli` — argparse entry point
 - `ui` — Flask dashboard
+- `proxmox` — optional local Proxmox node status + VM/CT listing
+- `alerts` — best-effort Telegram alerts + local alert history for the dashboard
 
 ## Notes on permissions
 
 The service principal needs at least **Reader** on the subscription and access
-to the **Microsoft.CostManagement** data (Cost Management Reader role).
+to the **Microsoft.CostManagement** data (Cost Management Reader role). The
+optional Proxmox token needs only the built-in **PVEAuditor** role.
+
+## Alerts
+
+A background refresher (`refresher.py`) periodically checks for:
+
+- an Azure spend spike vs. the 7-day median,
+- a new Azure resource group,
+- stale cost data (refresh failing repeatedly),
+- an Azure RBAC role assignment added or removed (**permission changes**),
+- (if Proxmox is configured) the Proxmox node going unreachable, and
+- (if Proxmox is configured) a previously-running VM/CT stopping (**critical service down**).
+
+Each alert type is cooldown-gated (12h by default) so a sustained condition
+alerts once, not every refresh cycle. Alerts post to Telegram when
+`~/.hermes/.env` has `TELEGRAM_BOT_TOKEN`/`TELEGRAM_HOME_CHANNEL` configured,
+and are always recorded to local history, visible on the dashboard's "Recent
+alerts" section regardless of whether Telegram delivery succeeded.

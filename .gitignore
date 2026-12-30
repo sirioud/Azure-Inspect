@@ -5,6 +5,7 @@ __pycache__/
 .eggs/
 build/
 dist/
+.venv/
 
 # Secrets — never commit real credentials
 .env
@@ -20,4 +21,6 @@ dist/
 .coverage
 htmlcov/
 uv.lock
+
+# Runtime cache (never commit real cached data)
 azure_inspect.db

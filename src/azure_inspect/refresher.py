@@ -23,9 +23,11 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
 from .cache import DataCache
-from .config import load_config
+from .compliance import list_role_assignments
+from .config import load_config, load_proxmox_config
 from .costs import cost_by_day, cost_by_resource_group, cost_by_resource_group_daily
 from .logs import get_activity_log
+from .proxmox import get_node_status, list_guests
 from .resources import list_resource_groups
 from . import alerts
 
@@ -33,7 +35,7 @@ log = logging.getLogger("azure_inspect.refresher")
 
 # Datasets the refresher keeps warm, with the callable that produces them.
 # Each returns a JSON-serialisable value (cached via DataCache.set).
-def _build_jobs(cfg):
+def _build_jobs(cfg, pve_cfg=None):
     def summary():
         rgs = list_resource_groups(cfg)
         costs = cost_by_resource_group(cfg, from_date=date.today() - timedelta(days=30))
@@ -58,7 +60,7 @@ def _build_jobs(cfg):
             "activity_count": len(logs),
         }
 
-    return {
+    jobs = {
         "summary": summary,
         "resources": lambda: [
             {"name": rg.name, "location": rg.location,
@@ -91,6 +93,15 @@ def _build_jobs(cfg):
             for e in get_activity_log(cfg, hours=24)
         ],
     }
+
+    # Proxmox node monitoring is optional: only add these jobs when configured,
+    # so an unconfigured install simply has no proxmox_* cache keys (the
+    # dashboard section then shows the same not_configured state as Azure's).
+    if pve_cfg is not None:
+        jobs["proxmox_node"] = lambda: _proxmox_node_payload(pve_cfg)
+        jobs["proxmox_guests"] = lambda: _proxmox_guests_payload(pve_cfg)
+
+    return jobs
 
 
 def _sample_history(cache: "DataCache") -> None:
@@ -129,10 +140,28 @@ def _sample_history(cache: "DataCache") -> None:
         log.warning("history sample failed: %s", exc)
 
 
-def _refresh_once(cache: DataCache, cfg) -> dict[str, str]:
+def _proxmox_node_payload(pve_cfg) -> dict:
+    s = get_node_status(pve_cfg)
+    return {
+        "node": s.node, "status": s.status, "cpu_percent": s.cpu_percent,
+        "mem_used": s.mem_used, "mem_total": s.mem_total,
+        "disk_used": s.disk_used, "disk_total": s.disk_total,
+        "uptime_seconds": s.uptime_seconds, "loadavg": list(s.loadavg),
+    }
+
+
+def _proxmox_guests_payload(pve_cfg) -> list[dict]:
+    return [
+        {"vmid": g.vmid, "name": g.name, "type": g.type, "status": g.status,
+         "cpu_percent": g.cpu_percent, "mem_used": g.mem_used, "mem_total": g.mem_total}
+        for g in list_guests(pve_cfg)
+    ]
+
+
+def _refresh_once(cache: DataCache, cfg, pve_cfg=None) -> dict[str, str]:
     """Refresh every dataset once. Returns {key: 'ok'|'error'}."""
     results: dict[str, str] = {}
-    jobs = _build_jobs(cfg)
+    jobs = _build_jobs(cfg, pve_cfg)
     names = list(jobs.keys())
     for i, key in enumerate(names):
         try:
@@ -153,7 +182,7 @@ def _refresh_once(cache: DataCache, cfg) -> dict[str, str]:
     return results
 
 
-def evaluate_alerts(cache: DataCache, cfg) -> None:
+def evaluate_alerts(cache: DataCache, cfg, pve_cfg=None) -> None:
     """Run the alert checks against current cache state and notify on findings.
 
     Best-effort: every check is wrapped so a failure in one never blocks the
@@ -220,6 +249,81 @@ def evaluate_alerts(cache: DataCache, cfg) -> None:
     except Exception as exc:
         log.warning("stale-data check failed: %s", exc)
 
+    # 4) Azure permission change: diff the current RBAC role-assignment set
+    #    (role, principal, scope) against a stored baseline, same shape as the
+    #    new-RG check above. Alerts on both additions and removals, since a
+    #    revoked role can be just as significant as a granted one.
+    try:
+        current_roles = {
+            (r.role, r.principal_id, r.scope) for r in list_role_assignments(cfg)
+        }
+        baseline_raw = cache.value("rbac_baseline")
+        if baseline_raw is None:
+            cache.set("rbac_baseline", [list(t) for t in current_roles])
+        else:
+            baseline_roles = {tuple(t) for t in baseline_raw}
+            added = current_roles - baseline_roles
+            removed = baseline_roles - current_roles
+            for role, principal, scope in sorted(added):
+                alerts.alert(
+                    f"rbac_added:{role}:{principal}:{scope}",
+                    f"\U0001f511 Azure RBAC grant added (sub {sub}): {role} to "
+                    f"{principal} at {scope}.",
+                )
+            for role, principal, scope in sorted(removed):
+                alerts.alert(
+                    f"rbac_removed:{role}:{principal}:{scope}",
+                    f"\U0001f511 Azure RBAC grant removed (sub {sub}): {role} from "
+                    f"{principal} at {scope}.",
+                )
+            if added or removed:
+                cache.set("rbac_baseline", [list(t) for t in current_roles])
+    except Exception as exc:
+        log.warning("rbac-change check failed: %s", exc)
+
+    # Proxmox checks only run when the node is configured.
+    if pve_cfg is None:
+        return
+
+    # 5) Proxmox node unreachable.
+    try:
+        get_node_status(pve_cfg)
+    except Exception as exc:
+        alerts.alert(
+            "proxmox_unreachable",
+            f"\U0001f534 Proxmox node '{pve_cfg.node}' ({pve_cfg.host}) is "
+            f"unreachable: {exc}",
+        )
+
+    # 6) Proxmox guest down: baseline-diff on currently-running VMs/CTs, same
+    #    pattern as the new-RG check — alert only on a running->stopped
+    #    transition, not on guests that were already stopped (e.g. templates).
+    try:
+        guests = list_guests(pve_cfg)
+        running_now = {f"{g.type}:{g.vmid}" for g in guests if g.status == "running"}
+        by_key = {f"{g.type}:{g.vmid}": g for g in guests}
+        baseline_raw = cache.value("pve_running_baseline")
+        if baseline_raw is None:
+            cache.set("pve_running_baseline", sorted(running_now))
+        else:
+            baseline_running = set(baseline_raw)
+            stopped = baseline_running - running_now
+            for key in sorted(stopped):
+                g = by_key.get(key)
+                label = f"{g.name} ({key})" if g else key
+                status = g.status if g else "missing"
+                alerts.alert(
+                    f"pve_down:{key}",
+                    f"\U0001f534 Proxmox guest {label} on '{pve_cfg.node}' is "
+                    f"down (status: {status}).",
+                )
+            # Always resync to the current running set so a guest that comes
+            # back up is re-armed for the next unexpected stop, and newly
+            # started guests join the watched baseline.
+            cache.set("pve_running_baseline", sorted(running_now))
+    except Exception as exc:
+        log.warning("proxmox-guest check failed: %s", exc)
+
 
 def start_refresher(
     cache: DataCache,
@@ -245,16 +349,20 @@ def start_refresher(
         except Exception as exc:
             log.error("refresher cannot load config, not starting: %s", exc)
             return
-        log.info("refresher started (interval=%dm)", interval)
+        pve_cfg = load_proxmox_config()
+        log.info(
+            "refresher started (interval=%dm, proxmox=%s)",
+            interval, "on" if pve_cfg else "off",
+        )
         # Initial fill so the cache is warm before the first user request.
-        _refresh_once(cache, cfg)
-        evaluate_alerts(cache, cfg)
+        _refresh_once(cache, cfg, pve_cfg)
+        evaluate_alerts(cache, cfg, pve_cfg)
         while not stop_event.is_set():
             if stop_event.wait(interval * 60):
                 break
             try:
-                _refresh_once(cache, cfg)
-                evaluate_alerts(cache, cfg)
+                _refresh_once(cache, cfg, pve_cfg)
+                evaluate_alerts(cache, cfg, pve_cfg)
             except Exception as exc:  # never let the loop die
                 log.error("refresher loop error: %s", exc)
 

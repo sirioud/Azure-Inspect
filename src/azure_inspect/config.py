@@ -67,3 +67,48 @@ def load_config(env_path: Path | None = None) -> AzureConfig:
         client_secret=os.environ["AZURE_CLIENT_SECRET"],
         subscription_id=os.environ["AZURE_SUBSCRIPTION_ID"],
     )
+
+
+@dataclass(frozen=True)
+class ProxmoxConfig:
+    """Connection details for a Proxmox VE node (API token auth)."""
+
+    host: str
+    node: str
+    token_id: str
+    token_secret: str
+    port: int = 8006
+    verify_ssl: bool = False
+
+    @property
+    def base_url(self) -> str:
+        return f"https://{self.host}:{self.port}/api2/json"
+
+    @property
+    def auth_header(self) -> dict[str, str]:
+        return {"Authorization": f"PVEAPIToken={self.token_id}={self.token_secret}"}
+
+
+_PROXMOX_REQUIRED = ("PROXMOX_HOST", "PROXMOX_NODE", "PROXMOX_TOKEN_ID", "PROXMOX_TOKEN_SECRET")
+
+
+def load_proxmox_config(env_path: Path | None = None) -> ProxmoxConfig | None:
+    """Load optional Proxmox node config from the environment.
+
+    Unlike ``load_config``, this never raises: Proxmox monitoring is an
+    optional add-on, so a missing/partial configuration just means the
+    feature is disabled (returns ``None``) rather than a hard error.
+    """
+    load_dotenv(env_path or DEFAULT_ENV_PATH)
+
+    if any(not os.getenv(name) for name in _PROXMOX_REQUIRED):
+        return None
+
+    return ProxmoxConfig(
+        host=os.environ["PROXMOX_HOST"],
+        node=os.environ["PROXMOX_NODE"],
+        token_id=os.environ["PROXMOX_TOKEN_ID"],
+        token_secret=os.environ["PROXMOX_TOKEN_SECRET"],
+        port=int(os.getenv("PROXMOX_PORT", "8006")),
+        verify_ssl=os.getenv("PROXMOX_VERIFY_SSL", "0") == "1",
+    )
