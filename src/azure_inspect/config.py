@@ -5,11 +5,14 @@ file that is NEVER committed to the repository). See .env.example.
 """
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import load_dotenv
+
+_logger = logging.getLogger(__name__)
 
 # Azure Resource Manager REST API version used across calls.
 ARM_API_VERSION = "2024-03-01"
@@ -91,6 +94,8 @@ class ProxmoxConfig:
 
 _PROXMOX_REQUIRED = ("PROXMOX_HOST", "PROXMOX_NODE", "PROXMOX_TOKEN_ID", "PROXMOX_TOKEN_SECRET")
 
+_warned_insecure_proxmox = False
+
 
 def load_proxmox_config(env_path: Path | None = None) -> ProxmoxConfig | None:
     """Load optional Proxmox node config from the environment.
@@ -99,10 +104,22 @@ def load_proxmox_config(env_path: Path | None = None) -> ProxmoxConfig | None:
     optional add-on, so a missing/partial configuration just means the
     feature is disabled (returns ``None``) rather than a hard error.
     """
+    global _warned_insecure_proxmox
     load_dotenv(env_path or DEFAULT_ENV_PATH)
 
     if any(not os.getenv(name) for name in _PROXMOX_REQUIRED):
         return None
+
+    verify_ssl = os.getenv("PROXMOX_VERIFY_SSL", "0") == "1"
+    if not verify_ssl and not _warned_insecure_proxmox:
+        _warned_insecure_proxmox = True
+        _logger.warning(
+            "PROXMOX_VERIFY_SSL is not set; TLS certificate verification is "
+            "disabled for the Proxmox API (fine for a self-signed cert on a "
+            "trusted LAN, but vulnerable to MITM on any less-trusted "
+            "network). Set PROXMOX_VERIFY_SSL=1 once a real certificate is "
+            "in place."
+        )
 
     return ProxmoxConfig(
         host=os.environ["PROXMOX_HOST"],
@@ -110,5 +127,5 @@ def load_proxmox_config(env_path: Path | None = None) -> ProxmoxConfig | None:
         token_id=os.environ["PROXMOX_TOKEN_ID"],
         token_secret=os.environ["PROXMOX_TOKEN_SECRET"],
         port=int(os.getenv("PROXMOX_PORT", "8006")),
-        verify_ssl=os.getenv("PROXMOX_VERIFY_SSL", "0") == "1",
+        verify_ssl=verify_ssl,
     )

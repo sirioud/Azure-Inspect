@@ -4,6 +4,8 @@ from __future__ import annotations
 import hmac
 import os
 import secrets
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
@@ -810,6 +812,46 @@ def _coerce_days(raw: str | None, default: int = 30) -> int:
     return d
 
 
+class _LoginLimiter:
+    """In-memory brute-force guard for /login, keyed by client IP.
+
+    hmac.compare_digest already closes the timing side-channel; this closes
+    the volume side-channel by locking an IP out for LOCKOUT_SECONDS after
+    MAX_ATTEMPTS consecutive failures within WINDOW_SECONDS.
+    """
+
+    MAX_ATTEMPTS = 5
+    WINDOW_SECONDS = 15 * 60
+    LOCKOUT_SECONDS = 15 * 60
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._failures: dict[str, list[float]] = {}
+        self._locked_until: dict[str, float] = {}
+
+    def blocked(self, key: str) -> float:
+        """Seconds remaining locked out (0 if not locked)."""
+        with self._lock:
+            until = self._locked_until.get(key, 0.0)
+            remaining = until - time.time()
+            return remaining if remaining > 0 else 0.0
+
+    def record_failure(self, key: str) -> None:
+        now = time.time()
+        with self._lock:
+            attempts = [t for t in self._failures.get(key, []) if now - t < self.WINDOW_SECONDS]
+            attempts.append(now)
+            self._failures[key] = attempts
+            if len(attempts) >= self.MAX_ATTEMPTS:
+                self._locked_until[key] = now + self.LOCKOUT_SECONDS
+                self._failures[key] = []
+
+    def record_success(self, key: str) -> None:
+        with self._lock:
+            self._failures.pop(key, None)
+            self._locked_until.pop(key, None)
+
+
 def create_app(
     config_provider: Optional[Callable[[], AzureConfig]] = None,
     debug: bool = False,
@@ -830,6 +872,7 @@ def create_app(
     """
     app = Flask(__name__)
     cache = DataCache()
+    login_limiter = _LoginLimiter()
 
     # --- password gate (optional) ---
     # Load .env so DASHBOARD_PASSWORD / DASHBOARD_SECRET are available in the
@@ -862,6 +905,12 @@ def create_app(
     # DASHBOARD_SECURE_COOKIE=1 to force Secure cookies.
     if os.environ.get("DASHBOARD_SECURE_COOKIE") == "1":
         app.config["SESSION_COOKIE_SECURE"] = True
+    elif auth is not False and required_pw:
+        app.logger.warning(
+            "DASHBOARD_SECURE_COOKIE is not set; the session cookie will be "
+            "sent over plain HTTP. Set DASHBOARD_SECURE_COOKIE=1 once this "
+            "dashboard is served over HTTPS."
+        )
 
     @app.before_request
     def _require_auth():
@@ -880,13 +929,20 @@ def create_app(
         if not required_pw:
             return redirect(url_for("index"))
         error = None
+        client_key = request.remote_addr or "unknown"
         if request.method == "POST":
+            remaining = login_limiter.blocked(client_key)
+            if remaining:
+                error = f"Too many attempts. Try again in {int(remaining // 60) + 1} minute(s)."
+                return render_template_string(_LOGIN_HTML, error=error), 429
             pw = request.form.get("password", "")
             # constant-time comparison to avoid timing leaks
             if hmac.compare_digest(pw, required_pw):
+                login_limiter.record_success(client_key)
                 session["authed"] = True
                 session.permanent = True
                 return redirect(url_for("index"))
+            login_limiter.record_failure(client_key)
             error = "Incorrect password"
         return render_template_string(_LOGIN_HTML, error=error)
 
